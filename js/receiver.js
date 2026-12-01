@@ -111,14 +111,25 @@ playerManager.setMessageInterceptor(
     preRollBreak.duration = 60; // 廣告長度 60s
     preRollBreak.isEmbedded = true; // 關鍵條件：宣告為 SSAI 內嵌廣告
 
-    // 2. 當起播時間 > 0，標記為已觀看 (isWatched = true)
-    if (requestedStartTime > 0) {
-      castDebugLogger.warn(
-          LOG_TAG,
-          `[REPRO] requestedStartTime (${requestedStartTime}s) > 0, marking break as isWatched = true`
-      );
-      preRollBreak.isWatched = true; // 關鍵條件：觸發 seekToBreakEnd 導致起播進度被洗為 0
-    }
+    // 2.1 當起播時間 > 0，標記為已觀看 (isWatched = true)
+    // if (requestedStartTime > 0) {
+    //  castDebugLogger.warn(
+    //      LOG_TAG,
+    //      `[REPRO] requestedStartTime (${requestedStartTime}s) > 0, marking break as isWatched = true`
+    //  );
+    //  preRollBreak.isWatched = true; // 關鍵條件：觸發 seekToBreakEnd 導致起播進度被洗為 0
+    // }
+
+    // 2.2 如果使用者起播時間在廣告之後，直接不把該廣告放進 breaks 陣列
+  if (requestedStartTime === 0) {
+    request.media.breaks = [preRollBreak];
+    request.media.breakClips = [clip];
+    } else {
+    // requestedStartTime > 0: 不宣告 pre-roll break，保護起播位置
+    request.media.breaks = [];
+    request.media.breakClips = [];
+  }
+
 
     // 3. 建立對應的 BreakClip
     const clip = new cast.framework.messages.BreakClip('repro_ad_clip_1');

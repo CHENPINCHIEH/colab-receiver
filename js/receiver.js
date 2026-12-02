@@ -12,11 +12,14 @@ const StreamType = {
 };
 const TEST_STREAM_TYPE = StreamType.DASH;
 
+// 切換測試模式：true = 套用 Workaround；false = 重現 b/589121499 Bug
+const ENABLE_WORKAROUND = true;
+
 const castDebugLogger = cast.debug.CastDebugLogger.getInstance();
 const LOG_TAG = 'MyAPP.LOG';
 
 castDebugLogger.setEnabled(true);
-castDebugLogger.showDebugLogs(true); // 在畫面左上角顯示 Debug Overlay
+castDebugLogger.showDebugLogs(true);
 
 castDebugLogger.loggerLevelByEvents = {
   'cast.framework.events.category.CORE': cast.framework.LoggerLevel.INFO,
@@ -31,26 +34,18 @@ async function makeRequest(method, url) {
   try {
     const response = await fetch(url, { method });
     if (!response.ok) {
-      throw {
-        status: response.status,
-        statusText: response.statusText
-      };
+      throw { status: response.status, statusText: response.statusText };
     }
     return await response.json();
   } catch (error) {
     castDebugLogger.error(LOG_TAG, 'makeRequest failed:', error);
-    if (error.status !== undefined) {
-      throw error;
-    }
-    throw {
-      status: 0,
-      statusText: error.message || 'Unknown error'
-    };
+    if (error.status !== undefined) throw error;
+    throw { status: 0, statusText: error.message || 'Unknown error' };
   }
 }
 
 // =============================================================================
-// 2. LOAD 攔截器 (注入重現 b/589121499 的關鍵邏輯)
+// 2. LOAD 攔截器
 // =============================================================================
 playerManager.setMessageInterceptor(
   cast.framework.messages.MessageType.LOAD,
@@ -62,9 +57,8 @@ playerManager.setMessageInterceptor(
       request.media = {};
     }
 
-    // 嘗試從外部 JSON 解析 metadata，若查無項目或傳入自訂 URL 則走 Fallback 流程
     try {
-      if (request.media.contentId) {
+      if (request.media.contentId && !request.media.contentId.startsWith('http')) {
         const data = await makeRequest('GET', SAMPLE_URL);
         const item = data[request.media.contentId];
 
@@ -85,66 +79,64 @@ playerManager.setMessageInterceptor(
         }
       }
     } catch (err) {
-      castDebugLogger.warn(LOG_TAG, 'Lookup in content.json failed or bypassed, falling back to default stream.');
+      castDebugLogger.warn(LOG_TAG, 'Lookup in content.json failed or bypassed.');
     }
 
-    // 若未解析出 contentUrl，填入可順利播放的標準 DASH 測試串流
     if (!request.media.contentUrl) {
-      request.media.contentUrl = DEFAULT_FALLBACK_MPD;
+      request.media.contentUrl = request.media.contentId && request.media.contentId.startsWith('http')
+        ? request.media.contentId
+        : DEFAULT_FALLBACK_MPD;
       request.media.contentType = StreamType.DASH;
     }
 
     castDebugLogger.warn(LOG_TAG, 'Playable URL: ' + request.media.contentUrl);
 
     // -------------------------------------------------------------------------
-    // [重現 b/589121499 缺陷的核心區塊]
+    // 宣告 Pre-roll Break（設為 10s，保留 50s 正片可供測試）
     // -------------------------------------------------------------------------
     const requestedStartTime = request.currentTime || 0;
-    castDebugLogger.warn(LOG_TAG, `[REPRO] Requested currentTime: ${requestedStartTime}s`);
+    const preRollDuration = 10;
+    castDebugLogger.warn(LOG_TAG, `[TEST] Requested currentTime: ${requestedStartTime}s`);
 
-    // 1. 宣告內嵌片頭廣告 (position = 0, isEmbedded = true)
-    const preRollBreak = new cast.framework.messages.Break(
-        'repro_pre_roll_break_1',
-        ['repro_ad_clip_1'],
-        0 // position 0: 片頭廣告 (Pre-roll)
-    );
-    preRollBreak.duration = 60; // 廣告長度 60s
-    preRollBreak.isEmbedded = true; // 關鍵條件：宣告為 SSAI 內嵌廣告
-
-    // 2.1 當起播時間 > 0，標記為已觀看 (isWatched = true)
-    // if (requestedStartTime > 0) {
-    //  castDebugLogger.warn(
-    //      LOG_TAG,
-    //      `[REPRO] requestedStartTime (${requestedStartTime}s) > 0, marking break as isWatched = true`
-    //  );
-    //  preRollBreak.isWatched = true; // 關鍵條件：觸發 seekToBreakEnd 導致起播進度被洗為 0
-    // }
-
-    // 2.2 如果使用者起播時間在廣告之後，直接不把該廣告放進 breaks 陣列
-  if (requestedStartTime === 0) {
-    request.media.breaks = [preRollBreak];
-    request.media.breakClips = [clip];
-    } else {
-    // requestedStartTime > 0: 不宣告 pre-roll break，保護起播位置
-    request.media.breaks = [];
-    request.media.breakClips = [];
-  }
-
-
-    // 3. 建立對應的 BreakClip
+    // 先宣告 BreakClip，避免 TDZ ReferenceError
     const clip = new cast.framework.messages.BreakClip('repro_ad_clip_1');
-    clip.duration = 60;
+    clip.duration = preRollDuration;
 
-    request.media.breaks = [preRollBreak];
-    request.media.breakClips = [clip];
-    // -------------------------------------------------------------------------
+    const preRollBreak = new cast.framework.messages.Break(
+      'repro_pre_roll_break_1',
+      ['repro_ad_clip_1'],
+      0
+    );
+    preRollBreak.duration = preRollDuration;
+    preRollBreak.isEmbedded = true;
+
+    if (ENABLE_WORKAROUND && requestedStartTime > 0) {
+      // [Workaround] 不註冊已看過的 pre-roll，避免觸發 EmbeddedPlayer 的 skip seek
+      // 若真實串流開頭含 10s 廣告 Period，應加上：request.currentTime = requestedStartTime + preRollDuration;
+      castDebugLogger.info(
+        LOG_TAG,
+        `[WORKAROUND] Bypass pre-roll registration for currentTime=${requestedStartTime}s`
+      );
+      request.media.breaks = [];
+      request.media.breakClips = [];
+    } else {
+      if (requestedStartTime > 0) {
+        castDebugLogger.warn(
+          LOG_TAG,
+          `[REPRO] Marking break as isWatched = true for currentTime=${requestedStartTime}s`
+        );
+        preRollBreak.isWatched = true;
+      }
+      request.media.breaks = [preRollBreak];
+      request.media.breakClips = [clip];
+    }
 
     return request;
   }
 );
 
 // =============================================================================
-// 3. 監聽 MEDIA_STATUS 驗證結果
+// 3. 監聽 MEDIA_STATUS 驗證第一個 PLAYING 的時間點
 // =============================================================================
 let hasLoggedFirstPlaying = false;
 playerManager.addEventListener(
@@ -154,10 +146,17 @@ playerManager.addEventListener(
     if (status && status.playerState === 'PLAYING') {
       if (!hasLoggedFirstPlaying) {
         hasLoggedFirstPlaying = true;
-        castDebugLogger.error(
+        if (status.currentTime === 0) {
+          castDebugLogger.error(
             LOG_TAG,
             `[BUG TRIGGERED] First PLAYING streamPosition: ${status.currentTime}s`
-        );
+          );
+        } else {
+          castDebugLogger.info(
+            LOG_TAG,
+            `[PLAYING OK] First PLAYING streamPosition: ${status.currentTime}s`
+          );
+        }
       }
     } else if (status && status.playerState === 'IDLE') {
       hasLoggedFirstPlaying = false;
@@ -166,7 +165,7 @@ playerManager.addEventListener(
 );
 
 // =============================================================================
-// 4. Smart Display 觸控 UI 控制 (Browse Content & Controls)
+// 4. Smart Display 觸控 UI 控制
 // =============================================================================
 const touchControls = cast.framework.ui.Controls.getInstance();
 const playerData = new cast.framework.ui.PlayerData();
